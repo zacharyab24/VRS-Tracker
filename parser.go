@@ -7,12 +7,12 @@ import (
 )
 
 type VRSEntry struct {
-	Standing      int       `bson:"standing"`
-	Points        int       `bson:"points"`
-	TeamName      string    `bson:"team_name"`
-	Roster        []string  `bson:"roster"`
-	StandingsDate string    `bson:"standings_date"`
-	SyncedAt      time.Time `bson:"synced_at"`
+	Standing      int
+	Points        int
+	TeamName      string
+	Roster        []string
+	StandingsDate string
+	SyncedAt      time.Time
 }
 
 // parseStandings parses the contents of a VRS standings markdown file into a slice of VRSEntry.

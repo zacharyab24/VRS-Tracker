@@ -2,28 +2,31 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// SyncStandings connects to MongoDB and replaces the standings collection if the fetched data
-// is newer than what is stored. Returns true if a sync was performed, false if the data was
-// already up to date.
+// SyncStandings connects to PostgreSQL and replaces the standings if the fetched data
+// is newer than what is stored. Returns true if a sync was performed, false if already
+// up to date.
 func SyncStandings(config Config, entries []VRSEntry) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	client, err := mongo.Connect(ctx, options.Client().ApplyURI(config.MongoUri))
+
+	pool, err := pgxpool.New(ctx, config.PostgresURI)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("connect: %w", err)
 	}
-	defer client.Disconnect(ctx)
+	defer pool.Close()
 
-	collection := client.Database(config.DatabaseName).Collection(config.CollectionName)
+	fetchedDate, err := time.Parse("2006_01_02", entries[0].StandingsDate)
+	if err != nil {
+		return false, fmt.Errorf("parse standings date %q: %w", entries[0].StandingsDate, err)
+	}
 
-	needed, err := syncNeeded(ctx, collection, entries[0].StandingsDate)
+	needed, err := syncNeeded(ctx, pool, fetchedDate)
 	if err != nil {
 		return false, err
 	}
@@ -31,66 +34,80 @@ func SyncStandings(config Config, entries []VRSEntry) (bool, error) {
 		return false, nil
 	}
 
-	if err := deleteStandings(ctx, collection); err != nil {
+	if err := deleteStandings(ctx, pool); err != nil {
 		return false, err
 	}
-	if err := insertStandings(ctx, collection, entries); err != nil {
+	if err := insertStandings(ctx, pool, entries, fetchedDate); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// syncNeeded checks whether the collection needs to be replaced. It groups documents by
-// standings_date and applies the following rules:
-//   - 0 groups: collection is empty, sync needed
-//   - 1 group: compare stored date against fetchedDate, sync only if different
-//   - 2+ groups: collection is in a inconsistent state, sync to recover
-func syncNeeded(ctx context.Context, col *mongo.Collection, fetchedDate string) (bool, error) {
-	pipeline := mongo.Pipeline{
-		{{Key: "$group", Value: bson.D{
-			{Key: "_id", Value: "$standings_date"},
-			{Key: "count", Value: bson.D{{Key: "$sum", Value: 1}}},
-		}}},
-	}
-
-	cursor, err := col.Aggregate(ctx, pipeline)
+// syncNeeded returns true when the DB is empty, has an inconsistent state (multiple dates),
+// or holds a different date than fetchedDate.
+func syncNeeded(ctx context.Context, pool *pgxpool.Pool, fetchedDate time.Time) (bool, error) {
+	var groupCount int
+	var latestDate *time.Time
+	err := pool.QueryRow(ctx, `
+		SELECT COUNT(DISTINCT standings_date), MAX(standings_date) FROM team_rankings
+	`).Scan(&groupCount, &latestDate)
 	if err != nil {
-		return false, err
-	}
-	defer cursor.Close(ctx)
-
-	var results []struct {
-		ID    string `bson:"_id"`
-		Count int    `bson:"count"`
-	}
-	if err := cursor.All(ctx, &results); err != nil {
-		return false, err
+		return false, fmt.Errorf("syncNeeded: %w", err)
 	}
 
-	switch len(results) {
+	switch groupCount {
 	case 0:
 		return true, nil
 	case 1:
-		return results[0].ID != fetchedDate, nil
+		return !latestDate.Truncate(24 * time.Hour).Equal(fetchedDate.Truncate(24 * time.Hour)), nil
 	default:
-		return true, nil
+		return true, nil // inconsistent state — resync
 	}
 }
 
-// deleteStandings removes all documents from the collection so that it is ready for a fresh insert
-func deleteStandings(ctx context.Context, col *mongo.Collection) error {
-	_, err := col.DeleteMany(ctx, bson.D{})
-	return err
+// deleteStandings clears all team_rankings rows. The teams table is preserved
+// since team identities have value beyond VRS data.
+func deleteStandings(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, err := pool.Exec(ctx, `DELETE FROM team_rankings`); err != nil {
+		return fmt.Errorf("deleteStandings: %w", err)
+	}
+	return nil
 }
 
-// insertStandings inserts the full VRS into the database
-func insertStandings(ctx context.Context, col *mongo.Collection, entries []VRSEntry) error {
+// insertStandings upserts each team into the teams table then inserts their ranking.
+func insertStandings(ctx context.Context, pool *pgxpool.Pool, entries []VRSEntry, standingsDate time.Time) error {
 	now := time.Now()
-	docs := make([]any, len(entries))
-	for i, e := range entries {
-		e.SyncedAt = now
-		docs[i] = e
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("insertStandings: begin tx: %w", err)
 	}
-	_, err := col.InsertMany(ctx, docs)
-	return err
+	defer tx.Rollback(ctx)
+
+	for _, e := range entries {
+		var teamID int
+		err := tx.QueryRow(ctx, `
+			INSERT INTO teams (canonical_name, source, external_id)
+			VALUES ($1, 'vrs', $1)
+			ON CONFLICT (source, external_id) DO UPDATE SET canonical_name = EXCLUDED.canonical_name
+			RETURNING id
+		`, e.TeamName).Scan(&teamID)
+		if err != nil {
+			return fmt.Errorf("insertStandings: upsert team %q: %w", e.TeamName, err)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO team_rankings (team_id, standing, points, roster, standings_date, synced_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (team_id, standings_date) DO UPDATE SET
+				standing   = EXCLUDED.standing,
+				points     = EXCLUDED.points,
+				roster     = EXCLUDED.roster,
+				synced_at  = EXCLUDED.synced_at
+		`, teamID, e.Standing, e.Points, e.Roster, standingsDate, now); err != nil {
+			return fmt.Errorf("insertStandings: insert ranking for %q: %w", e.TeamName, err)
+		}
+	}
+
+	return tx.Commit(ctx)
 }
