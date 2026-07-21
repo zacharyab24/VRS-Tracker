@@ -7,11 +7,9 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// Config holds the connection parameters for MongoDB.
+// Config holds the connection parameters for the database.
 type Config struct {
-	MongoUri       string
-	DatabaseName   string
-	CollectionName string
+	PostgresURI string
 }
 
 // NewConfig loads configuration from a .env file and returns a populated Config.
@@ -25,8 +23,6 @@ func NewConfig() (Config, error) {
 	}
 
 	return Config{
-		MongoUri:       os.Getenv("MONGO_URI"),
-		DatabaseName:   os.Getenv("DATABASE_NAME"),
-		CollectionName: os.Getenv("COLLECTION_NAME"),
+		PostgresURI: os.Getenv("POSTGRES_URI"),
 	}, nil
 }

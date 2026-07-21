@@ -8,10 +8,9 @@ Was originally created for use within the [PickemsBot](https://github.com/zachar
 Create a `.env` file in the project root:
 
 ```
-MONGO_URI=mongodb://localhost:27017
-DATABASE_NAME=your_db
-COLLECTION_NAME=your_collection
+POSTGRES_URI="postgres://localhost:27017
 ```
+Note, this assumes the database and schema already exists, it provides no logic to create this, as I made this script to run with an existing database
 
 ## Running
 
