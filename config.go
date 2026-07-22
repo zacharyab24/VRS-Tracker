@@ -9,7 +9,8 @@ import (
 
 // Config holds the connection parameters for the database.
 type Config struct {
-	PostgresURI string
+	PostgresURI      string
+	PandaScoreAPIKey string
 }
 
 // NewConfig loads configuration from a .env file and returns a populated Config.
@@ -23,6 +24,7 @@ func NewConfig() (Config, error) {
 	}
 
 	return Config{
-		PostgresURI: os.Getenv("POSTGRES_URI"),
+		PostgresURI:      os.Getenv("POSTGRES_URI"),
+		PandaScoreAPIKey: os.Getenv("PANDASCORE_API_KEY"),
 	}, nil
 }
