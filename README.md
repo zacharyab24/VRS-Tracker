@@ -1,3 +1,5 @@
+This project is being archived. Development is being transitioned into the [PickemsBot](https://github.com/zacharyab24/PickemsBot) repo as part of the v4 rework
+
 # VRS Tracker
 
 Fetches the latest [Counter-Strike Regional Standings](https://github.com/ValveSoftware/counter-strike_regional_standings) from GitHub, parses the markdown, and stores the results in MongoDB. Intended to run as a cron job. \
