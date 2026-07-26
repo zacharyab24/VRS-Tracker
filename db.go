@@ -73,12 +73,13 @@ func SyncTournaments(config Config, active []Tournament) error {
 		activeIDs = append(activeIDs, externalID)
 
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO tournaments (external_id, source, name, series_id, is_finished)
-			VALUES ($1, 'pandascore', $2, $3, false)
+			INSERT INTO tournaments (external_id, source, name, round, series_id, is_finished)
+			VALUES ($1, 'pandascore', $2, $3, $4, false)
 			ON CONFLICT (source, external_id) DO UPDATE SET
 				name      = EXCLUDED.name,
+				round     = EXCLUDED.round,
 				series_id = EXCLUDED.series_id
-		`, externalID, t.DisplayName(), strconv.Itoa(t.SerieID)); err != nil {
+		`, externalID, t.DisplayName(), t.Round, strconv.Itoa(t.SerieID)); err != nil {
 			return fmt.Errorf("SyncTournaments: upsert %q: %w", t.DisplayName(), err)
 		}
 	}
