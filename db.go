@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -41,6 +42,63 @@ func SyncStandings(config Config, entries []VRSEntry) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// SyncTournaments upserts the active (upcoming + running) tournaments as not-finished,
+// then marks any pandascore tournament that has dropped out of the active set as finished.
+//
+// The finished-sweep only runs when active is non-empty: an empty set almost always means
+// a bad API response rather than "no tournaments exist", and sweeping on it would wrongly
+// mark every row finished. Callers must ensure both PandaScore fetches succeeded before
+// combining them into active — a failed fetch must not reach here as a short active set.
+func SyncTournaments(config Config, active []Tournament) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, config.PostgresURI)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	defer pool.Close()
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("SyncTournaments: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	activeIDs := make([]string, 0, len(active))
+	for _, t := range active {
+		externalID := strconv.Itoa(t.ID)
+		activeIDs = append(activeIDs, externalID)
+
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO tournaments (external_id, source, name, round, series_id, is_finished)
+			VALUES ($1, 'pandascore', $2, $3, $4, false)
+			ON CONFLICT (source, external_id) DO UPDATE SET
+				name      = EXCLUDED.name,
+				round     = EXCLUDED.round,
+				series_id = EXCLUDED.series_id
+		`, externalID, t.DisplayName(), t.Round, strconv.Itoa(t.SerieID)); err != nil {
+			return fmt.Errorf("SyncTournaments: upsert %q: %w", t.DisplayName(), err)
+		}
+	}
+
+	if len(activeIDs) == 0 {
+		return fmt.Errorf("SyncTournaments: empty active set, skipping finished-sweep")
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE tournaments
+		   SET is_finished = true
+		 WHERE source = 'pandascore'
+		   AND is_finished = false
+		   AND external_id <> ALL($1)
+	`, activeIDs); err != nil {
+		return fmt.Errorf("SyncTournaments: finished-sweep: %w", err)
+	}
+
+	return tx.Commit(ctx)
 }
 
 // syncNeeded returns true when the DB is empty, has an inconsistent state (multiple dates),
